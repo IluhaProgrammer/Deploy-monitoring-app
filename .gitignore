@@ -1,0 +1,4 @@
+ci-cd-proj
+ci-cd-proj.pub
+.env
+*.pycache

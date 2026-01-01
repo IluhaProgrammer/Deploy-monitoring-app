@@ -1,0 +1,117 @@
+stages:
+  - lint
+  - sast 
+  - unit
+  - build_app
+  - build_nginx
+  - trivy_scan
+  - deploy
+
+linter_testing:
+  image: python:3.11
+  stage: lint
+  script: 
+    - python -m pip install --upgrade pip
+    - pip install flake8
+    - flake8 .
+
+sast_scanning_code:
+  stage: sast 
+  image: python:3.11
+  script:
+    - python -m pip install --upgrade pip
+    - pip install bandit 
+    - python -m bandit -r app -f json -o bandit-report.json
+  artifacts:
+    when: always
+    paths:
+      - bandit-report.json
+    expire_in: 1 week
+
+unit_testing_app:
+  stage: unit
+  image: python:3.11
+  dependencies: []
+  script:
+    - python -m pip install --upgrade pip
+    - pip install httpx pytest uvicorn fastapi prometheus_client
+    - pytest
+
+building_app_image:
+  stage: build_app
+  image: docker:27
+  dependencies: []
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_success
+    - when: never
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t ${CI_REGISTRY_IMAGE}/app:latest ./app
+    - docker push ${CI_REGISTRY_IMAGE}/app:latest
+
+building_nginx_image:
+  stage: build_nginx
+  image: docker:27
+  dependencies: []
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      when: on_success
+    - when: never
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t ${CI_REGISTRY_IMAGE}/nginx:latest ./nginx
+    - docker push ${CI_REGISTRY_IMAGE}/nginx:latest
+
+scanning_image_by_trivy:
+  stage: trivy_scan
+  image: 
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  dependencies: []
+  variables:
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+    TRIVY_AUTH_URL: "$CI_REGISTRY"
+  script:
+    - trivy image --exit-code 0 --severity HIGH ${CI_REGISTRY_IMAGE}/app:latest -o trivy-app.txt
+    - trivy image --exit-code 0 --severity HIGH ${CI_REGISTRY_IMAGE}/nginx:latest -o trivy-nginx.txt
+  artifacts:
+    paths:
+      - trivy-app.txt
+      - trivy-nginx.txt
+    expire_in: 1 week 
+
+deploying_to_app_vm:
+  stage: deploy 
+  image: alpine:latest
+  dependencies: []
+  environment: production
+  before_script:
+    - apk add --no-cache openssh-client
+    - chmod 400 $SSH_KEY
+  script:
+    - ssh -o StrictHostKeyChecking=no -i $SSH_KEY $SERVER_USER@$VPS_HOST "
+      docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY &&
+      mkdir -p /home/$SERVER_USER/project &&
+      cd /home/$SERVER_USER/project && 
+      docker network create app_network || true &&
+      docker compose pull &&
+      docker compose up -d &&
+      export IMAGE_NAME='registry.gitlab.com/iluhaprogrammer/deploy-monitoring-app/app:latest' &&
+      chmod +x ./switch-nginx.sh &&
+      ./switch-nginx.sh"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+    - when: never
